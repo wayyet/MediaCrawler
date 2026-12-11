@@ -351,10 +351,11 @@ class DouYinCrawler(AbstractCrawler):
                     "height": 1080
                 },
                 user_agent=user_agent,
+                channel="msedge",  # [2026-11-21 auto-video-editor 接入固定] 四平台统一用系统 Edge(Chromium 内核);原为 Playwright 自带 chromium(用户指示)
             )  # type: ignore
             return browser_context
         else:
-            browser = await chromium.launch(headless=headless, proxy=playwright_proxy)  # type: ignore
+            browser = await chromium.launch(headless=headless, proxy=playwright_proxy, channel="msedge")  # [2026-11-21 auto-video-editor 接入固定] 同上,用 Edge
             browser_context = await browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=user_agent)
             return browser_context
 

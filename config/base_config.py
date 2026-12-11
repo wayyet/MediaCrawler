@@ -80,7 +80,10 @@ BROWSER_LAUNCH_TIMEOUT = 60
 # 用户需要在 Chrome 中开启远程调试：chrome://inspect/#remote-debugging
 # 或者使用命令行参数启动 Chrome：--remote-debugging-port=9222
 # 这种方式反检测效果最好，因为直接使用用户真实浏览器的所有 Cookie、扩展和浏览历史
-CDP_CONNECT_EXISTING = True
+# [2026-11-20 auto-video-editor 接入固定] 改为 False(方案B):由 MediaCrawler 自启
+# 独立 Chrome + 专用 profile(browser_data/cdp_xhs_user_data_dir),与用户日常
+# 浏览器完全隔离,不要求远程调试预配置;首次运行需扫码登录一次。上游默认 True。
+CDP_CONNECT_EXISTING = False
 
 # 程序结束时是否自动关闭浏览器
 # 设置为 False 可以保持浏览器运行，方便调试

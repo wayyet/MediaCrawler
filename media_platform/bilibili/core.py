@@ -535,12 +535,12 @@ class BilibiliCrawler(AbstractCrawler):
                     "height": 1080
                 },
                 user_agent=user_agent,
-                channel="chrome",  # Use system's stable Chrome version
+                channel="msedge",  # [2026-11-21 auto-video-editor 接入固定] 本机无 Google Chrome,改用系统 Edge(Chromium 内核);上游默认 chrome
             )
             return browser_context
         else:
             # type: ignore
-            browser = await chromium.launch(headless=headless, proxy=playwright_proxy, channel="chrome")
+            browser = await chromium.launch(headless=headless, proxy=playwright_proxy, channel="msedge")  # [2026-11-21 auto-video-editor 接入固定] 同上,用 Edge
             browser_context = await browser.new_context(viewport={"width": 1920, "height": 1080}, user_agent=user_agent)
             return browser_context
 

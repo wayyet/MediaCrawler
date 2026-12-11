@@ -171,6 +171,30 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         )
         return cookie_dict.get("LOGIN_STATUS") == "1"
 
+    async def probe_login_state(self, browser_context: BrowserContext) -> tuple[str, str]:
+        """Tri-state login probe for the login preflight gate.
+
+        Mirrors pong(browser_context) (localStorage first, cookie fallback) but
+        distinguishes definite logged-out evidence from page/browser errors.
+        Returns (state, detail); state in LOGGED_IN | NOT_LOGGED_IN | CHECK_ERROR.
+        detail carries no cookie/token content.
+
+        [2026-11-21 auto-video-editor 接入固定] 登录预检闸门新增;上游无此方法。
+        """
+        try:
+            local_storage = await self.playwright_page.evaluate("() => window.localStorage")
+            if local_storage.get("HasUserLogin", "") == "1":
+                return ("LOGGED_IN", "localStorage HasUserLogin=1")
+            _, cookie_dict = await utils.convert_browser_context_cookies(
+                browser_context,
+                urls=self.cookie_urls,
+            )
+            if cookie_dict.get("LOGIN_STATUS") == "1":
+                return ("LOGGED_IN", "cookie LOGIN_STATUS=1")
+            return ("NOT_LOGGED_IN", "neither HasUserLogin nor LOGIN_STATUS set")
+        except Exception as e:
+            return ("CHECK_ERROR", f"{type(e).__name__}: {e}")
+
     async def update_cookies(self, browser_context: BrowserContext, urls: Optional[list[str]] = None):
         cookie_str, cookie_dict = await utils.convert_browser_context_cookies(
             browser_context,

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import config
+import tools.cdp_browser as cdp_mod
 from tools.cdp_browser import CDPBrowserManager
 
 
@@ -92,4 +93,49 @@ async def test_launched_browser_uses_discovered_websocket_url(monkeypatch):
     manager._get_browser_websocket_url.assert_awaited_once_with(9223)
     playwright.chromium.connect_over_cdp.assert_awaited_once_with(
         "ws://localhost:9223/devtools/browser/generated-id"
+    )
+
+
+def test_default_manager_keeps_legacy_launch_contract(monkeypatch):
+    monkeypatch.setattr(config, "CDP_CONNECT_EXISTING", False)
+    manager = CDPBrowserManager()
+    assert manager.launch_attempts == 2
+    assert manager.profile_name is None
+    assert manager.debug_address == "0.0.0.0"
+    assert manager.extra_browser_args == ()
+    monkeypatch.setattr(config, "CDP_CONNECT_EXISTING", True)
+    assert manager.connect_existing is True
+
+
+@pytest.mark.asyncio
+async def test_session_manager_launches_once_with_shared_profile_and_loopback(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(config, "SAVE_LOGIN_STATE", True)
+    monkeypatch.setattr(config, "BROWSER_LAUNCH_TIMEOUT", 1)
+    monkeypatch.setattr(cdp_mod, "_resolve_browser_data_root", lambda: str(tmp_path))
+    monkeypatch.setattr(cdp_mod.asyncio, "sleep", AsyncMock())
+    manager = CDPBrowserManager(
+        launch_attempts=1,
+        connect_existing=False,
+        profile_name="web_topic",
+        debug_address="127.0.0.1",
+        extra_browser_args=("--no-restore-last-session", "about:blank"),
+    )
+    manager.debug_port = 9222
+    manager._get_browser_path = AsyncMock(return_value="/fake/browser")
+    manager._test_cdp_connection = AsyncMock(return_value=True)
+    manager.launcher = MagicMock()
+    manager.launcher.find_available_port.return_value = 9333
+    manager.launcher.wait_for_browser_ready.return_value = True
+
+    await manager._launch_browser("/fake/browser", headless=False)
+
+    manager.launcher.launch_browser.assert_called_once_with(
+        browser_path="/fake/browser",
+        debug_port=9222,
+        headless=False,
+        user_data_dir=str(tmp_path / "cdp_web_topic_user_data_dir"),
+        debug_address="127.0.0.1",
+        extra_args=["--no-restore-last-session", "about:blank"],
     )

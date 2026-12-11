@@ -41,6 +41,10 @@ class BrowserLauncher:
         self.system = platform.system()
         self.browser_process = None
         self.debug_port = None
+        # [2026-11-21 auto-video-editor 接入固定] 记录本进程启动的专用 profile:
+        # Chromium 分离启动后 launcher 进程秒退,真浏览器进程与 Popen 句柄脱钩,
+        # cleanup 必须按 --user-data-dir 标记清理真浏览器(见 cleanup)。
+        self.user_data_dir = None
 
     def detect_browser_paths(self) -> List[str]:
         """
@@ -117,7 +121,9 @@ class BrowserLauncher:
         raise RuntimeError(f"Cannot find available port, tried {start_port} to {port-1}")
 
     def launch_browser(self, browser_path: str, debug_port: int, headless: bool = False,
-                      user_data_dir: Optional[str] = None) -> subprocess.Popen:
+                      user_data_dir: Optional[str] = None,
+                      debug_address: str = "0.0.0.0",
+                      extra_args: Optional[List[str]] = None) -> subprocess.Popen:
         """
         Launch browser process
         """
@@ -125,7 +131,7 @@ class BrowserLauncher:
         args = [
             browser_path,
             f"--remote-debugging-port={debug_port}",
-            "--remote-debugging-address=0.0.0.0",  # Allow remote access
+            f"--remote-debugging-address={debug_address}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-timer-throttling",
@@ -144,6 +150,14 @@ class BrowserLauncher:
             "--disable-infobars",  # Disable info bars
         ]
 
+        # [2026-11-21 auto-video-editor 接入固定] 屏蔽系统代理:本机系统代理
+        # (127.0.0.1:3067)会劫持爬取浏览器流量,国内平台(douyin 等)经境外
+        # 出口加载 30s 超时 —— dy 探活/生产 NETWORK_ERROR 的网络层根因
+        # (受控实验:--no-proxy-server 后 douyin.com 200 直连成功)。
+        # 如确需走系统代理,设 MC_CDP_ALLOW_SYSTEM_PROXY=1 退出本行为。
+        if os.environ.get("MC_CDP_ALLOW_SYSTEM_PROXY", "").strip() not in ("1", "true", "True"):
+            args.append("--no-proxy-server")
+
         # Headless mode
         if headless:
             args.extend([
@@ -159,6 +173,7 @@ class BrowserLauncher:
         # User data directory
         if user_data_dir:
             args.append(f"--user-data-dir={user_data_dir}")
+        args.extend(extra_args or [])
 
         utils.logger.info(f"[BrowserLauncher] Launching browser: {browser_path}")
         utils.logger.info(f"[BrowserLauncher] Debug port: {debug_port}")
@@ -182,6 +197,7 @@ class BrowserLauncher:
                 )
 
             self.browser_process = process
+            self.user_data_dir = user_data_dir
             return process
 
         except Exception as e:
@@ -195,7 +211,22 @@ class BrowserLauncher:
         utils.logger.info(f"[BrowserLauncher] Waiting for browser to be ready on port {debug_port}...")
 
         start_time = time.time()
+        detached_logged = False
         while time.time() - start_time < timeout:
+            # [2026-11-21 auto-video-editor 接入固定] Chromium 分离启动:launcher
+            # 进程拉起真浏览器后立即 exit 0,真浏览器继续存活并开调试端口。
+            # 进程退出**不是**失败信号,只记一次日志,继续轮询端口 —— 把它当
+            # 失败会误杀正常启动(真失败=端口在整个超时窗口内不开)。
+            if (
+                not detached_logged
+                and self.browser_process is not None
+                and self.browser_process.poll() is not None
+            ):
+                detached_logged = True
+                utils.logger.info(
+                    "[BrowserLauncher] Launcher process exited (Chromium detach "
+                    "is normal); keep polling the debug port"
+                )
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                     s.settimeout(1)
@@ -238,18 +269,63 @@ class BrowserLauncher:
         except Exception:
             return "Unknown Browser", "Unknown Version"
 
+    def kill_stale_profile_browsers(self, user_data_dir: Optional[str]) -> None:
+        """[2026-11-21 auto-video-editor 接入固定] 按命令行标记清理占用指定
+        profile 的真浏览器进程(Windows)。
+
+        背景:Chromium 分离启动让 launcher 进程秒退、真浏览器与 Popen 句柄
+        脱钩,旧 cleanup() 见句柄已退就 return,真浏览器残留并独占 profile,
+        下一次 CDP 启动握手给它后秒退、调试端口永远不开 —— console-1d98fe3a7bec
+        两平台 60s 超时的根因。标记经环境变量传递,查询脚本自身命令行不含
+        标记字面量,避免自匹配;再排除自身 PID 双保险。只影响带本 profile
+        路径的进程,用户日常浏览器不受影响。注意:Edge 子进程命令行里路径是
+        **带引号**的(--user-data-dir="C:\\..."),带 ``--user-data-dir=`` 前缀
+        匹配会在引号处断开 —— 因此只匹配 profile 路径本身。
+        """
+        if not user_data_dir or self.system != "Windows":
+            return
+        ps_script = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -like ('*' + $env:MC_PROFILE_UD_MARKER + '*') "
+            "-and $_.ProcessId -ne $PID } | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+                env={**os.environ, "MC_PROFILE_UD_MARKER": str(user_data_dir)},
+            )
+            utils.logger.info(
+                "[BrowserLauncher] Profile-marker cleanup done (stale browsers holding the profile killed if any)"
+            )
+        except Exception as exc:
+            utils.logger.warning(f"[BrowserLauncher] Profile-marker cleanup failed: {exc}")
+
     def cleanup(self):
         """
         Cleanup resources, close browser process
         """
         if not self.browser_process:
+            # [2026-11-21 auto-video-editor 接入固定] 句柄为空也可能有真浏览器
+            # 残留(分离启动),按 profile 标记兜底清理。
+            if self.user_data_dir:
+                self.kill_stale_profile_browsers(self.user_data_dir)
             return
 
         process = self.browser_process
 
         if process.poll() is not None:
-            utils.logger.info("[BrowserLauncher] Browser process already exited, no cleanup needed")
+            # [2026-11-21 auto-video-editor 接入固定] launcher 进程已退是
+            # Chromium 分离启动的常态,真浏览器可能仍活着占着 profile ——
+            # 不能直接 return,必须按标记清理真浏览器。
+            utils.logger.info("[BrowserLauncher] Launcher process already exited; killing any live browser holding the profile")
             self.browser_process = None
+            if self.user_data_dir:
+                self.kill_stale_profile_browsers(self.user_data_dir)
             return
 
         utils.logger.info("[BrowserLauncher] Closing browser process...")
@@ -270,6 +346,10 @@ class BrowserLauncher:
                         errors='ignore'
                     )
                     process.wait(timeout=5)
+                # [2026-11-21 auto-video-editor 接入固定] taskkill /T 杀不到已脱钩
+                # 的真浏览器进程,按 profile 标记兜底。
+                if self.user_data_dir:
+                    self.kill_stale_profile_browsers(self.user_data_dir)
             else:
                 pgid = os.getpgid(process.pid)
                 try:

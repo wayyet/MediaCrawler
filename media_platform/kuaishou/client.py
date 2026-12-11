@@ -210,6 +210,25 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
             ping_flag = False
         return ping_flag
 
+    async def probe_login_state(self) -> tuple[str, str]:
+        """[AVE-PATCH ks-login-probe v1 2026-12-10] 精确三态分类：仅探针接口 UNAUTHENTICATED 判未登录。
+
+        网络/超时/HTTP/JSON/签名/未知 GraphQL 错误仍 CHECK_ERROR，fail-closed。
+        分类器真相源见主仓库 patches/mediacrawler/09ed1ec62d88/ks_login_probe.py。
+        """
+        from ks_login_probe import classify_probe  # noqa: E402  MC 根注入文件
+
+        post_data = {
+            "operationName": "visionProfileUserList",
+            "variables": {"ftype": 1},
+            "query": self.graphql.get("vision_profile_user_list"),
+        }
+        try:
+            res = await self.post("", post_data)
+        except Exception as e:  # noqa: BLE001  异常内容交由精确分类器判定
+            return classify_probe(exception=e)
+        return classify_probe(response=res)
+
     async def update_cookies(self, browser_context: BrowserContext, urls: Optional[list[str]] = None):
         cookie_str, cookie_dict = await utils.convert_browser_context_cookies(
             browser_context,

@@ -33,17 +33,57 @@ from tools.browser_launcher import BrowserLauncher
 from tools import utils
 
 
+def _resolve_browser_data_root() -> str:
+    """[2026-11-21 auto-video-editor 接入固定] CDP profile 根目录迁出 OneDrive 同步路径。
+
+    上游固定 <项目根>/browser_data(位于 OneDrive 同步盘);同步锁/句柄滞后
+    曾致 Edge CDP 启动频繁 60s 超时、进程"起了又退"(console-1d98fe3a7bec
+    两平台连挂的实证)。默认改落 %LOCALAPPDATA%/MediaCrawler/browser_data
+    (非同步盘);环境变量 MC_BROWSER_DATA_ROOT 可显式覆盖;无 LOCALAPPDATA
+    的环境维持上游行为。
+    """
+    env_root = os.environ.get("MC_BROWSER_DATA_ROOT", "").strip()
+    if env_root:
+        return env_root
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        return os.path.join(local_app_data, "MediaCrawler", "browser_data")
+    return os.path.join(os.getcwd(), "browser_data")
+
+
 class CDPBrowserManager:
     """
     CDP browser manager, responsible for launching and managing browsers connected via CDP
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        launch_attempts: int = 2,
+        connect_existing: Optional[bool] = None,
+        profile_name: Optional[str] = None,
+        debug_address: str = "0.0.0.0",
+        extra_browser_args: Optional[list[str]] = None,
+    ):
         self.launcher = BrowserLauncher()
         self.browser: Optional[Browser] = None
         self.browser_context: Optional[BrowserContext] = None
+        self.browser_ws_url: Optional[str] = None
         self.debug_port: Optional[int] = None
+        self.launch_attempts = max(1, int(launch_attempts))
+        self._connect_existing_override = (
+            None if connect_existing is None else bool(connect_existing)
+        )
+        self.profile_name = str(profile_name) if profile_name else None
+        self.debug_address = str(debug_address or "0.0.0.0")
+        self.extra_browser_args = tuple(extra_browser_args or ())
         self._cleanup_registered = False
+
+    @property
+    def connect_existing(self) -> bool:
+        if self._connect_existing_override is not None:
+            return self._connect_existing_override
+        return config.CDP_CONNECT_EXISTING
 
     def _register_cleanup_handlers(self):
         """
@@ -106,7 +146,7 @@ class CDPBrowserManager:
         Launch browser and connect via CDP
         """
         try:
-            if config.CDP_CONNECT_EXISTING:
+            if self.connect_existing:
                 # Connect to an existing browser that already has remote debugging enabled
                 return await self._connect_existing_browser(playwright, playwright_proxy, user_agent)
 
@@ -255,27 +295,57 @@ class CDPBrowserManager:
         # Set user data directory (if save login state is enabled)
         user_data_dir = None
         if config.SAVE_LOGIN_STATE:
-            user_data_dir = os.path.join(
-                os.getcwd(),
-                "browser_data",
-                f"cdp_{config.USER_DATA_DIR % config.PLATFORM}",
+            profile_dir = (
+                f"cdp_{self.profile_name}_user_data_dir"
+                if self.profile_name
+                else f"cdp_{config.USER_DATA_DIR % config.PLATFORM}"
             )
+            user_data_dir = os.path.join(_resolve_browser_data_root(), profile_dir)
             os.makedirs(user_data_dir, exist_ok=True)
             utils.logger.info(f"[CDPBrowserManager] User data directory: {user_data_dir}")
 
         # Launch browser
-        self.launcher.browser_process = self.launcher.launch_browser(
-            browser_path=browser_path,
-            debug_port=self.debug_port,
-            headless=headless,
-            user_data_dir=user_data_dir,
-        )
+        # [2026-11-21 auto-video-editor 接入固定] 启动失败重试一次:首次失败后
+        # 清理占用本 profile 的残留浏览器进程(仅按 --user-data-dir 精确匹配,
+        # 不碰用户日常浏览器)并换新端口再试;两次都失败才抛错,由上层回退
+        # 标准模式。背景:闸门探活浏览器与爬取共用同一 profile,探活刚结束
+        # 爬取进程就"起了又退"(console-1d98fe3a7bec 实证,两平台各白等 60s)。
+        for attempt in range(1, self.launch_attempts + 1):
+            launch_kwargs: dict[str, Any] = {
+                "browser_path": browser_path,
+                "debug_port": self.debug_port,
+                "headless": headless,
+                "user_data_dir": user_data_dir,
+            }
+            if self.debug_address != "0.0.0.0":
+                launch_kwargs["debug_address"] = self.debug_address
+            if self.extra_browser_args:
+                launch_kwargs["extra_args"] = list(self.extra_browser_args)
+            self.launcher.browser_process = self.launcher.launch_browser(**launch_kwargs)
 
-        # Wait for browser to be ready
-        if not self.launcher.wait_for_browser_ready(
-            self.debug_port, config.BROWSER_LAUNCH_TIMEOUT
-        ):
-            raise RuntimeError(f"Browser failed to start within {config.BROWSER_LAUNCH_TIMEOUT} seconds")
+            # Wait for browser to be ready
+            if self.launcher.wait_for_browser_ready(
+                self.debug_port, config.BROWSER_LAUNCH_TIMEOUT
+            ):
+                break
+            utils.logger.error(
+                f"[CDPBrowserManager] Browser launch attempt {attempt}/{self.launch_attempts} failed "
+                f"on port {self.debug_port}"
+            )
+            if attempt < self.launch_attempts:
+                self._cleanup_stale_profile_browsers(user_data_dir)
+                self.debug_port = self.launcher.find_available_port(self.debug_port + 1)
+                utils.logger.info(
+                    f"[CDPBrowserManager] Retrying browser launch on new port {self.debug_port}"
+                )
+        else:
+            attempts_detail = (
+                "retried once" if self.launch_attempts == 2 else f"attempts={self.launch_attempts}"
+            )
+            raise RuntimeError(
+                f"Browser failed to start within {config.BROWSER_LAUNCH_TIMEOUT} seconds "
+                f"({attempts_detail})"
+            )
 
         # Extra wait for CDP service to fully start
         await asyncio.sleep(1)
@@ -286,12 +356,20 @@ class CDPBrowserManager:
                 "[CDPBrowserManager] CDP connection test failed, but will continue to try connecting"
             )
 
+    def _cleanup_stale_profile_browsers(self, user_data_dir: Optional[str]) -> None:
+        """[2026-11-21 auto-video-editor 接入固定] 清理占用本 profile 的残留
+        浏览器进程(实现统一收敛到 BrowserLauncher.kill_stale_profile_browsers)。
+        """
+        self.launcher.kill_stale_profile_browsers(user_data_dir)
+
     async def _get_browser_websocket_url(self, debug_port: int) -> str:
         """
         Get browser WebSocket connection URL
         """
         try:
-            async with httpx.AsyncClient() as client:
+            # trust_env=False: never route localhost CDP traffic through system
+            # proxy env (HTTP_PROXY etc.) - proxying 127.0.0.1:9223 returns 502
+            async with httpx.AsyncClient(trust_env=False) as client:
                 response = await client.get(
                     f"http://localhost:{debug_port}/json/version", timeout=10
                 )
@@ -316,7 +394,7 @@ class CDPBrowserManager:
         Connect to browser via CDP
         """
         try:
-            if config.CDP_CONNECT_EXISTING:
+            if self.connect_existing:
                 # Existing browser remote debugging in Chrome 136+ does not expose
                 # /json/version. Connect directly and wait for user confirmation.
                 ws_url = f"ws://localhost:{self.debug_port}/devtools/browser"
@@ -367,6 +445,7 @@ class CDPBrowserManager:
                 utils.logger.info(f"[CDPBrowserManager] Connecting to browser via CDP: {ws_url}")
                 self.browser = await playwright.chromium.connect_over_cdp(ws_url)
 
+            self.browser_ws_url = ws_url
             if self.browser.is_connected():
                 utils.logger.info("[CDPBrowserManager] Successfully connected to browser")
                 utils.logger.info(
@@ -510,7 +589,7 @@ class CDPBrowserManager:
                     self.browser = None
 
             # Close browser process (skip if connected to existing browser - we didn't launch it)
-            if config.CDP_CONNECT_EXISTING:
+            if self.connect_existing:
                 utils.logger.info(
                     "[CDPBrowserManager] Connected to existing browser, skipping process cleanup"
                 )

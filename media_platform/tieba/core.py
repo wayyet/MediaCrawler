@@ -628,11 +628,11 @@ class TieBaCrawler(AbstractCrawler):
                 proxy=playwright_proxy,  # type: ignore
                 viewport={"width": 1920, "height": 1080},
                 user_agent=user_agent,
-                channel="chrome",  # Use system's stable Chrome version
+                channel="msedge",  # [2026-11-21 auto-video-editor 接入固定] 全平台统一系统 Edge(Chromium 内核),本地自带 chromium 已删除;上游默认 chrome
             )
             return browser_context
         else:
-            browser = await chromium.launch(headless=headless, proxy=playwright_proxy, channel="chrome")  # type: ignore
+            browser = await chromium.launch(headless=headless, proxy=playwright_proxy, channel="msedge")  # [2026-11-21 auto-video-editor 接入固定] 同上,用 Edge
             browser_context = await browser.new_context(
                 viewport={"width": 1920, "height": 1080}, user_agent=user_agent
             )

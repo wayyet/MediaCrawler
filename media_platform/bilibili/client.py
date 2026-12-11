@@ -166,6 +166,27 @@ class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
             ping_flag = False
         return ping_flag
 
+    async def probe_login_state(self) -> tuple[str, str]:
+        """Tri-state login probe for the login preflight gate.
+
+        Uses the same nav endpoint as pong(); pong() stays bool-compatible.
+        Returns (state, detail); state in LOGGED_IN | NOT_LOGGED_IN | CHECK_ERROR.
+        detail carries no cookie/token content.
+
+        [2026-11-21 auto-video-editor 接入固定] 登录预检闸门新增;上游无此方法。
+        """
+        try:
+            response = await self.get("/x/web-interface/nav")
+        except Exception as e:
+            return ("CHECK_ERROR", f"{type(e).__name__}: {e}")
+        if not isinstance(response, dict):
+            return ("CHECK_ERROR", "unexpected nav response type")
+        if response.get("isLogin"):
+            return ("LOGGED_IN", "nav isLogin=true")
+        if "isLogin" in response:
+            return ("NOT_LOGGED_IN", "nav isLogin=false")
+        return ("CHECK_ERROR", "nav response missing isLogin")
+
     async def update_cookies(self, browser_context: BrowserContext, urls: Optional[list[str]] = None):
         cookie_str, cookie_dict = await utils.convert_browser_context_cookies(
             browser_context,

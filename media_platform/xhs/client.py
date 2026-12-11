@@ -280,6 +280,29 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         utils.logger.info(f"[XiaoHongShuClient.pong] Login state result: {ping_flag}")
         return ping_flag
 
+    async def probe_login_state(self) -> tuple[str, str]:
+        """Tri-state login probe for the login preflight gate.
+
+        Uses the same underlying endpoint as pong(); pong() stays bool-compatible.
+        Returns (state, detail); state in:
+            LOGGED_IN     - definite login evidence
+            NOT_LOGGED_IN - definite logged-out evidence (API answered without success)
+            CHECK_ERROR   - network/API/transport error; must NOT trigger QR login
+        detail carries no cookie/token content.
+
+        [2026-11-21 auto-video-editor 接入固定] 登录预检闸门新增;上游无此方法。
+        """
+        try:
+            self_info: Optional[Dict] = await self.query_self()
+        except Exception as e:
+            return ("CHECK_ERROR", f"{type(e).__name__}: {e}")
+        if self_info and self_info.get("data", {}).get("result", {}).get("success"):
+            return ("LOGGED_IN", "selfinfo success")
+        if self_info is None:
+            # HTTP 非 200:传输层异常,不是"确定未登录"的回答
+            return ("CHECK_ERROR", "selfinfo http non-200")
+        return ("NOT_LOGGED_IN", "selfinfo answered without success flag")
+
     async def update_cookies(self, browser_context: BrowserContext, urls: Optional[list[str]] = None):
         """
         Update cookies method provided by API client, usually called after successful login
