@@ -29,7 +29,9 @@ from playwright.async_api import Browser, BrowserContext, Playwright
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 import config
+from tools import edge_profile
 from tools.browser_launcher import BrowserLauncher
+from tools.profile_lock import ProfileLock
 from tools import utils
 
 
@@ -75,14 +77,24 @@ class CDPBrowserManager:
             None if connect_existing is None else bool(connect_existing)
         )
         self.profile_name = str(profile_name) if profile_name else None
-        self.debug_address = str(debug_address or "0.0.0.0")
+        # [MC-EDGE-AUTH-20261211-01 §5.1] 调试地址强制回环:自动化浏览器的 CDP
+        # 不能暴露到非本机网卡(通用管理器旧默认值是 0.0.0.0)。
+        self.debug_address = edge_profile.normalize_debug_address(debug_address)
         self.extra_browser_args = tuple(extra_browser_args or ())
         self._cleanup_registered = False
+        # [§5.1/Phase 1] 统一 Profile 解析:预检(check_login)与生产
+        # (web_topic_session)只要都不显式指定 isolated,就得到同一个 Profile。
+        self.profile_spec = edge_profile.resolve_profile_spec(self.profile_name)
+        self.profile_lock: Optional[ProfileLock] = None
+        self.browser_pid: Optional[int] = None
 
     @property
     def connect_existing(self) -> bool:
         if self._connect_existing_override is not None:
             return self._connect_existing_override
+        # attach 模式永远只连不启(§5.4/Phase 6)
+        if getattr(self.profile_spec, "mode", None) == edge_profile.SESSION_MODE_ATTACH:
+            return True
         return config.CDP_CONNECT_EXISTING
 
     def _register_cleanup_handlers(self):
@@ -97,6 +109,7 @@ class CDPBrowserManager:
             if self.launcher and self.launcher.browser_process:
                 utils.logger.info("[CDPBrowserManager] atexit: Cleaning up browser process")
                 self.launcher.cleanup()
+            self._release_profile_lock()
 
         # Register atexit cleanup
         atexit.register(sync_cleanup)
@@ -150,22 +163,28 @@ class CDPBrowserManager:
                 # Connect to an existing browser that already has remote debugging enabled
                 return await self._connect_existing_browser(playwright, playwright_proxy, user_agent)
 
+            # 0. 启动前校验 Profile(§5.1):拒绝日常默认 Profile / 非目录 / 非法模式
+            edge_profile.validate_profile_spec(self.profile_spec)
+
             # 1. Detect browser path
             browser_path = await self._get_browser_path()
 
             # 2. Get available port
-            self.debug_port = self.launcher.find_available_port(config.CDP_DEBUG_PORT)
+            self.debug_port = self.launcher.find_available_port(edge_profile.cdp_port())
 
-            # 3. Launch browser
+            # 3. Acquire cross-process profile lock (§5.4)
+            self._acquire_profile_lock()
+
+            # 4. Launch browser
             await self._launch_browser(browser_path, headless)
 
-            # 4. Register cleanup handlers (ensure cleanup on abnormal exit)
+            # 5. Register cleanup handlers (ensure cleanup on abnormal exit)
             self._register_cleanup_handlers()
 
-            # 5. Connect via CDP
+            # 6. Connect via CDP
             await self._connect_via_cdp(playwright)
 
-            # 6. Create browser context
+            # 7. Create browser context
             browser_context = await self._create_browser_context(
                 playwright_proxy, user_agent
             )
@@ -178,6 +197,30 @@ class CDPBrowserManager:
             await self.cleanup()
             raise
 
+    def _acquire_profile_lock(self) -> None:
+        """[§5.4] 同一 Profile 只允许一个会话写占用;占用进程已退出则安全回收。"""
+        if self.connect_existing or not getattr(self.profile_spec, "owned", True):
+            return
+        timeout = float(getattr(config, "EDGE_PROFILE_LOCK_TIMEOUT", 30) or 0)
+        lock = ProfileLock(
+            self.profile_spec.user_data_dir,
+            session_id=f"pid-{os.getpid()}",
+            timeout=timeout,
+        )
+        info = lock.acquire()
+        self.profile_lock = lock
+        utils.logger.info(
+            "[CDPBrowserManager] Profile lock acquired: profile_id=%s profile=%s owner_pid=%s",
+            self.profile_spec.profile_id,
+            edge_profile.profile_label(self.profile_spec.user_data_dir),
+            info.pid,
+        )
+
+    def _release_profile_lock(self) -> None:
+        if self.profile_lock is not None:
+            self.profile_lock.release()
+            self.profile_lock = None
+
     async def _connect_existing_browser(
         self,
         playwright: Playwright,
@@ -189,7 +232,7 @@ class CDPBrowserManager:
         User needs to enable remote debugging via chrome://inspect/#remote-debugging
         or launch Chrome with --remote-debugging-port flag.
         """
-        self.debug_port = config.CDP_DEBUG_PORT
+        self.debug_port = edge_profile.cdp_port()
         utils.logger.info(
             f"[CDPBrowserManager] Connecting to existing browser on port {self.debug_port}..."
         )
@@ -238,42 +281,47 @@ class CDPBrowserManager:
     async def _get_browser_path(self) -> str:
         """
         Get browser path
+
+        [MC-EDGE-AUTH-20261211-01 §5.2] 按 BROWSER_TYPE 解析:edge 模式只接受
+        Microsoft Edge,缺 Edge 时明确失败,不回退 Chrome(否则登录态复用失效)。
         """
-        # Prefer user-defined path
-        if config.CUSTOM_BROWSER_PATH and os.path.isfile(config.CUSTOM_BROWSER_PATH):
-            utils.logger.info(
-                f"[CDPBrowserManager] Using custom browser path: {config.CUSTOM_BROWSER_PATH}"
+        detected = self.launcher.detect_browser_paths()
+        browser_path = edge_profile.resolve_browser_executable(
+            getattr(config, "BROWSER_TYPE", edge_profile.BROWSER_TYPE_EDGE),
+            custom_path=getattr(config, "CUSTOM_BROWSER_PATH", ""),
+            fallback_paths=detected,
+        )
+        browser_name, browser_version = self.launcher.verify_browser_executable(browser_path)
+        if (
+            str(getattr(config, "BROWSER_TYPE", "")).strip().lower()
+            == edge_profile.BROWSER_TYPE_EDGE
+            and browser_name != "Microsoft Edge"
+        ):
+            raise edge_profile.EdgeProfileConfigError(
+                f"BROWSER_TYPE=edge 但解析到的可执行文件不是 Edge({browser_path})"
             )
-            return config.CUSTOM_BROWSER_PATH
-
-        # Auto-detect browser path
-        browser_paths = self.launcher.detect_browser_paths()
-
-        if not browser_paths:
-            raise RuntimeError(
-                "No available browser found. Please ensure Chrome or Edge browser is installed, "
-                "or set CUSTOM_BROWSER_PATH in config file to specify browser path."
-            )
-
-        browser_path = browser_paths[0]  # Use the first browser found
-        browser_name, browser_version = self.launcher.get_browser_info(browser_path)
 
         utils.logger.info(
             f"[CDPBrowserManager] Detected browser: {browser_name} ({browser_version})"
         )
-        utils.logger.info(f"[CDPBrowserManager] Browser path: {browser_path}")
-
+        utils.logger.info(
+            "[CDPBrowserManager] Browser executable label: "
+            + edge_profile.profile_label(browser_path)
+        )
+        self.browser_name = browser_name
+        self.browser_version = browser_version
         return browser_path
 
     async def _test_cdp_connection(self, debug_port: int) -> bool:
         """
         Test if CDP connection is available
         """
+        host = self.debug_address
         try:
             # Simple socket connection test
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.settimeout(5)
-                result = s.connect_ex(("localhost", debug_port))
+                result = s.connect_ex((host, debug_port))
                 if result == 0:
                     utils.logger.info(
                         f"[CDPBrowserManager] CDP port {debug_port} is accessible"
@@ -295,14 +343,15 @@ class CDPBrowserManager:
         # Set user data directory (if save login state is enabled)
         user_data_dir = None
         if config.SAVE_LOGIN_STATE:
-            profile_dir = (
-                f"cdp_{self.profile_name}_user_data_dir"
-                if self.profile_name
-                else f"cdp_{config.USER_DATA_DIR % config.PLATFORM}"
-            )
-            user_data_dir = os.path.join(_resolve_browser_data_root(), profile_dir)
+            # [MC-EDGE-AUTH-20261211-01 Phase 1] 路径只来自统一解析层,不再由调用方
+            # 拼 profile_name —— 这是"预检/生产 Profile 分裂"的修复点。
+            user_data_dir = str(self.profile_spec.user_data_dir)
             os.makedirs(user_data_dir, exist_ok=True)
-            utils.logger.info(f"[CDPBrowserManager] User data directory: {user_data_dir}")
+            utils.logger.info(
+                "[CDPBrowserManager] User data directory label: %s (profile_id=%s)",
+                edge_profile.profile_label(self.profile_spec.user_data_dir),
+                self.profile_spec.profile_id,
+            )
 
         # Launch browser
         # [2026-11-21 auto-video-editor 接入固定] 启动失败重试一次:首次失败后
@@ -316,12 +365,16 @@ class CDPBrowserManager:
                 "debug_port": self.debug_port,
                 "headless": headless,
                 "user_data_dir": user_data_dir,
+                # [§5.1] 调试接口只绑回环,并显式指定 Profile 目录(Default/Profile N)
+                "debug_address": self.debug_address,
             }
-            if self.debug_address != "0.0.0.0":
-                launch_kwargs["debug_address"] = self.debug_address
+            if self.profile_spec.profile_directory:
+                launch_kwargs["profile_directory"] = self.profile_spec.profile_directory
             if self.extra_browser_args:
                 launch_kwargs["extra_args"] = list(self.extra_browser_args)
             self.launcher.browser_process = self.launcher.launch_browser(**launch_kwargs)
+            if self.launcher.browser_process is not None:
+                self.browser_pid = getattr(self.launcher.browser_process, "pid", None)
 
             # Wait for browser to be ready
             if self.launcher.wait_for_browser_ready(
@@ -371,7 +424,7 @@ class CDPBrowserManager:
             # proxy env (HTTP_PROXY etc.) - proxying 127.0.0.1:9223 returns 502
             async with httpx.AsyncClient(trust_env=False) as client:
                 response = await client.get(
-                    f"http://localhost:{debug_port}/json/version", timeout=10
+                    f"http://{self.debug_address}:{debug_port}/json/version", timeout=10
                 )
                 if response.status_code == 200:
                     data = response.json()
@@ -397,7 +450,7 @@ class CDPBrowserManager:
             if self.connect_existing:
                 # Existing browser remote debugging in Chrome 136+ does not expose
                 # /json/version. Connect directly and wait for user confirmation.
-                ws_url = f"ws://localhost:{self.debug_port}/devtools/browser"
+                ws_url = f"ws://{self.debug_address}:{self.debug_port}/devtools/browser"
                 utils.logger.info(f"[CDPBrowserManager] Connecting to existing browser via CDP: {ws_url}")
                 utils.logger.info(
                     "[CDPBrowserManager] Please check your browser for a confirmation dialog and accept it"
@@ -451,6 +504,14 @@ class CDPBrowserManager:
                 utils.logger.info(
                     f"[CDPBrowserManager] Browser contexts count: {len(self.browser.contexts)}"
                 )
+                # Windows 上 `msedge.exe --version` 不返回版本;CDP 上报的 browser.version
+                # 才是权威值(§5.2 第 5 条:启动后需自证实际浏览器版本)。
+                cdp_version = getattr(self.browser, "version", None)
+                if cdp_version and getattr(self, "browser_version", None) in (None, "Unknown Version", "unknown"):
+                    self.browser_version = str(cdp_version)
+                    utils.logger.info(
+                        f"[CDPBrowserManager] Browser version (CDP): {self.browser_version}"
+                    )
             else:
                 raise RuntimeError("CDP connection failed")
 
@@ -589,11 +650,11 @@ class CDPBrowserManager:
                     self.browser = None
 
             # Close browser process (skip if connected to existing browser - we didn't launch it)
-            if self.connect_existing:
+            if self.connect_existing or not getattr(self.profile_spec, "owned", True):
                 utils.logger.info(
-                    "[CDPBrowserManager] Connected to existing browser, skipping process cleanup"
+                    "[CDPBrowserManager] Attached to an external browser, skipping process cleanup"
                 )
-            elif force or config.AUTO_CLOSE_BROWSER:
+            elif force or self._auto_close_enabled():
                 # force=True means force close, ignoring AUTO_CLOSE_BROWSER config
                 # Used for handling abnormal exit or manual cleanup
                 if self.launcher and self.launcher.browser_process:
@@ -605,14 +666,46 @@ class CDPBrowserManager:
                     "[CDPBrowserManager] Browser process kept running (AUTO_CLOSE_BROWSER=False)"
                 )
 
+            # [§5.4] 释放跨进程 Profile 锁:必须在浏览器关闭/落盘之后
+            self._release_profile_lock()
+
         except Exception as e:
             utils.logger.error(f"[CDPBrowserManager] Error during resource cleanup: {e}")
+            self._release_profile_lock()
+
+    def _auto_close_enabled(self) -> bool:
+        configured = getattr(config, "EDGE_AUTO_CLOSE_BROWSER", None)
+        mode = getattr(self.profile_spec, "mode", None)
+        if mode in (edge_profile.SESSION_MODE_MANAGED, edge_profile.SESSION_MODE_ATTACH) and configured is not None:
+            return bool(configured)
+        return bool(config.AUTO_CLOSE_BROWSER)
 
     def is_connected(self) -> bool:
         """
         Check if connected to browser
         """
         return self.browser is not None and self.browser.is_connected()
+
+    async def health_check(self) -> Dict[str, Any]:
+        """[§5.3] 会话健康检查(脱敏),供 supervisor / 日志核对使用。"""
+        payload: Dict[str, Any] = {
+            "connected": self.is_connected(),
+            "profile_id": self.profile_spec.profile_id,
+            "session_mode": self.profile_spec.mode,
+            "profile_path_label": edge_profile.profile_label(self.profile_spec.user_data_dir),
+            "debug_host": self.debug_address,
+            "debug_port": self.debug_port,
+            "browser_pid": self.browser_pid,
+        }
+        if self.profile_lock is not None:
+            payload["profile_lock"] = self.profile_lock.describe()
+        if self.browser is not None:
+            try:
+                payload["contexts"] = len(self.browser.contexts)
+                payload["version"] = self.browser.version
+            except Exception:
+                pass
+        return payload
 
     async def get_browser_info(self) -> Dict[str, Any]:
         """
@@ -630,6 +723,10 @@ class CDPBrowserManager:
                 "contexts_count": contexts_count,
                 "debug_port": self.debug_port,
                 "is_connected": self.is_connected(),
+                "profile_id": self.profile_spec.profile_id,
+                "session_mode": self.profile_spec.mode,
+                "browser_name": getattr(self, "browser_name", None),
+                "browser_version": getattr(self, "browser_version", None),
             }
         except Exception as e:
             utils.logger.warning(f"[CDPBrowserManager] Failed to get browser info: {e}")

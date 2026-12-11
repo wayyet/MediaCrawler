@@ -105,6 +105,31 @@ class BrowserLauncher:
 
         return paths
 
+    def detect_edge_path(self) -> Optional[str]:
+        """[MC-EDGE-AUTH-20261211-01 §5.2] 只解析 Microsoft Edge 稳定版路径。
+
+        与 `detect_browser_paths()` 不同,本方法不掺入 Chrome:目标是复用 Edge
+        登录态时,程序绝不能被"第一个检测到的浏览器"带去 Chrome。
+        """
+        from tools.edge_profile import edge_candidate_paths
+
+        for path in edge_candidate_paths():
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        return None
+
+    def detect_chrome_path(self) -> Optional[str]:
+        from tools.edge_profile import chrome_candidate_paths
+
+        for path in chrome_candidate_paths():
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+        return None
+
+    def verify_browser_executable(self, browser_path: str) -> Tuple[str, str]:
+        """启动后自证:返回 (浏览器名, 版本号),用于断言"确实启动了 Edge"(§5.2 第 5 条)。"""
+        return self.get_browser_info(browser_path)
+
     def find_available_port(self, start_port: int = 9222) -> int:
         """
         Find available port
@@ -123,7 +148,8 @@ class BrowserLauncher:
     def launch_browser(self, browser_path: str, debug_port: int, headless: bool = False,
                       user_data_dir: Optional[str] = None,
                       debug_address: str = "0.0.0.0",
-                      extra_args: Optional[List[str]] = None) -> subprocess.Popen:
+                      extra_args: Optional[List[str]] = None,
+                      profile_directory: Optional[str] = None) -> subprocess.Popen:
         """
         Launch browser process
         """
@@ -173,6 +199,9 @@ class BrowserLauncher:
         # User data directory
         if user_data_dir:
             args.append(f"--user-data-dir={user_data_dir}")
+        # Edge/Chromium User Data 根内的 Profile 目录(Default / Profile 1 ...)
+        if profile_directory:
+            args.append(f"--profile-directory={profile_directory}")
         args.extend(extra_args or [])
 
         utils.logger.info(f"[BrowserLauncher] Launching browser: {browser_path}")

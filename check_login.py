@@ -40,6 +40,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import config  # noqa: E402  (MediaCrawler 全局配置;PLATFORM/LOGIN_TYPE 在运行时覆写)
+from tools.edge_profile import profile_label, resolve_profile_spec  # noqa: E402
 
 PROTOCOL_VERSION = 1
 
@@ -57,8 +58,10 @@ def _emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _emit_progress(event: str, platform: str) -> None:
-    _emit({"type": "progress", "event": event, "platform": platform})
+def _emit_progress(event: str, platform: str, **extra: Any) -> None:
+    payload: dict[str, Any] = {"type": "progress", "event": event, "platform": platform}
+    payload.update(extra)
+    _emit(payload)
 
 
 def _emit_result(
@@ -67,18 +70,23 @@ def _emit_result(
     login_attempted: bool,
     elapsed_ms: int,
     detail: str,
+    identity: Optional[dict[str, Any]] = None,
 ) -> None:
-    _emit(
-        {
-            "type": "result",
-            "platform": platform,
-            "state": state,
-            "login_attempted": bool(login_attempted),
-            "elapsed_ms": int(elapsed_ms),
-            # detail 只含异常类型/简短原因,不含 Cookie、Token、二维码内容
-            "detail": str(detail or "")[:500],
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": "result",
+        "platform": platform,
+        "state": state,
+        "login_attempted": bool(login_attempted),
+        "elapsed_ms": int(elapsed_ms),
+        # detail 只含异常类型/简短原因,不含 Cookie、Token、二维码内容
+        "detail": str(detail or "")[:500],
+    }
+    if identity:
+        # 脱敏会话身份:用于核对"预检与生产是否同一 Profile"(§Phase 1 验收)
+        payload["profile_id"] = identity.get("profile_id")
+        payload["profile_path_label"] = identity.get("profile_path_label")
+        payload["session_mode"] = identity.get("session_mode")
+    _emit(payload)
 
 
 class _PlatformProbe:
@@ -279,6 +287,19 @@ async def run(args: argparse.Namespace) -> int:
     # 运行时覆写全局配置:CDP profile 与登录方式与生产扫码路径一致
     config.PLATFORM = platform
     config.LOGIN_TYPE = "qrcode"
+    # [MC-EDGE-AUTH-20261211-01 Phase 1] 预检使用与生产**同一** Profile 解析策略:
+    # 不再按平台隐式创建 cdp_xhs,而是拿到 managed/isolated 统一的 spec。
+    spec = resolve_profile_spec(None)
+    identity = {
+        "profile_id": spec.profile_id,
+        "session_mode": spec.mode,
+        "profile_path_label": profile_label(spec.user_data_dir),
+    }
+    print(
+        "[check_login] session_mode={session_mode} profile_id={profile_id} "
+        "profile_path={profile_path_label}".format(**identity),
+        file=sys.stderr,
+    )
     login_attempted = False
     state, detail = STATE_CHECK_ERROR, "not run"
     probe = _PlatformProbe(platform, interactive=bool(args.interactive))
@@ -288,7 +309,7 @@ async def run(args: argparse.Namespace) -> int:
 
         playwright = await async_playwright().start()
         await probe.setup(playwright)
-        _emit_progress("browser_launched", platform)
+        _emit_progress("browser_launched", platform, **identity)
         _emit_progress("probing", platform)
         state, detail, login_attempted = await inspect_login(
             probe,
@@ -307,7 +328,7 @@ async def run(args: argparse.Namespace) -> int:
                 except Exception:
                     pass
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    _emit_result(platform, state, login_attempted, elapsed_ms, detail)
+    _emit_result(platform, state, login_attempted, elapsed_ms, detail, identity)
     return 0 if state == STATE_LOGGED_IN else 1
 
 

@@ -188,3 +188,19 @@ database/*.db
 # 本机补丁备份（改文件前的手工副本，不入库）
 *.bak.before-*
 *.bak.2026*
+# ============================================================
+# Edge 登录态复用(MC-EDGE-AUTH-20261211-01 §10)
+#   Profile / Cookie 数据库 / 迁移 marker 属敏感数据:禁止入库、禁止上传。
+#   专用 Profile 默认落在 %LOCALAPPDATA%\MediaCrawler\Edge\User Data(不在仓库内);
+#   以下规则覆盖把 EDGE_USER_DATA_DIR 指进仓库时的情况。
+# ============================================================
+browser_data/
+**/User Data/
+**/Default/Network/Cookies
+**/Default/Network/Cookies-journal
+**/Local Storage/
+**/IndexedDB/
+**/.web_topic_profile_migration_v1.json
+**/.web_topic_profile_migration_v2.json
+*.mcprofile.lock
+edge_managed_user_data/

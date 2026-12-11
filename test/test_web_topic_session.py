@@ -11,7 +11,7 @@ import pytest
 import config
 import web_topic_session as session_mod
 from tools import utils
-from tools.web_topic_profile import MigrationPlan
+from tools.web_topic_profile import MigrationPlan, PlatformSnapshot
 from var import crawler_type_var
 
 
@@ -53,6 +53,7 @@ class _Manager:
         self.launch_calls = 0
         self.cleanup_calls = 0
         self.connected = True
+        self.browser_pid = None
         self.instances.append(self)
 
     async def launch_and_connect(self, playwright: Any, **kwargs: Any) -> _Context:
@@ -178,6 +179,7 @@ async def test_start_launches_one_browser_and_migrates_into_same_context(
 
     async def fake_collect(*args: Any, **kwargs: Any) -> MigrationPlan:
         order.append("collect")
+        assert kwargs["profile_id"] == "edge-managed"
         return plan
 
     async def fake_apply(context: Any, migration_plan: MigrationPlan, **kwargs: Any) -> dict:
@@ -204,7 +206,9 @@ async def test_start_launches_one_browser_and_migrates_into_same_context(
         return manager
 
     monkeypatch.setattr(config, "SAVE_LOGIN_STATE", config.SAVE_LOGIN_STATE)
-    monkeypatch.setattr(session_mod, "CDPBrowserManager", fake_manager)
+    monkeypatch.setattr(config, "EDGE_SESSION_MODE", "managed")
+    monkeypatch.setattr(config, "EDGE_USER_DATA_DIR", str(tmp_path / "edge"))
+    monkeypatch.setattr(session_mod, "EdgeBrowserManager", fake_manager)
     monkeypatch.setattr(session_mod, "ParentWatch", _ParentWatch)
     monkeypatch.setattr(session_mod, "collect_migration_plan", fake_collect)
     monkeypatch.setattr(session_mod, "apply_migration_plan", fake_apply)
@@ -226,11 +230,75 @@ async def test_start_launches_one_browser_and_migrates_into_same_context(
     assert manager_kwargs["launch_attempts"] == 1
     assert manager_kwargs["profile_name"] == "web_topic"
     assert manager_kwargs["debug_address"] == "127.0.0.1"
+    assert manager_kwargs["session_id"] == "test-session"
     assert manager.launch_kwargs["headless"] is False
     assert order == ["collect", "launch", "apply"]
     assert ready["launch_count"] == 1 and ready["browser_pid"] == 123
     assert ready["browser_ws_id"]
+    # 统一身份:预检与生产可对比的脱敏字段
+    assert ready["profile_id"] == "edge-managed"
+    assert ready["session_mode"] == "managed"
+    assert ready["profile_path_label"]
     assert utils.show_qrcode is original_show_qrcode
+
+
+@pytest.mark.asyncio
+async def test_migration_import_runs_platform_probe_before_ready(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """迁移后必须跑平台探针;探针结果回填 marker,快照导入本身不算登录成功。"""
+    manager = _Manager()
+    playwright = _Playwright()
+    snapshot = PlatformSnapshot(platform="xhs", cookies=[{"name": "a"}])
+    plan = MigrationPlan(
+        snapshots={"xhs": snapshot},
+        results={"xhs": {"snapshot_status": "not_started"}},
+        source_found=True,
+        reason="ready",
+        fingerprints={"xhs": "fp"},
+    )
+    recorded: list[tuple[str, str]] = []
+    verified: list[str] = []
+
+    async def fake_collect(*args: Any, **kwargs: Any) -> MigrationPlan:
+        return plan
+
+    async def fake_apply(context: Any, migration_plan: MigrationPlan, **kwargs: Any) -> dict:
+        verify = kwargs["verify"]
+        verified.append(await verify("xhs"))
+        return {"performed": True, "reason": "migrated", "platforms": {}}
+
+    class _PWFactory:
+        async def start(self) -> _Playwright:
+            return playwright
+
+    class _LoggedInClient:
+        async def probe_login_state(self, browser_context: Any = None) -> tuple[str, str]:
+            return session_mod.STATE_LOGGED_IN, "ok"
+
+    async def fake_platform_probe(platform: str) -> _Probe:
+        probe = _Probe(platform)
+        probe.client = _LoggedInClient()
+        return probe
+
+    monkeypatch.setattr(config, "EDGE_SESSION_MODE", "managed")
+    monkeypatch.setattr(config, "EDGE_USER_DATA_DIR", str(tmp_path / "edge"))
+    monkeypatch.setattr(session_mod, "EdgeBrowserManager", lambda **kwargs: manager)
+    monkeypatch.setattr(session_mod, "ParentWatch", _ParentWatch)
+    monkeypatch.setattr(session_mod, "collect_migration_plan", fake_collect)
+    monkeypatch.setattr(session_mod, "apply_migration_plan", fake_apply)
+    monkeypatch.setattr(session_mod, "record_auth_result", lambda *a, **k: recorded.append((a[0], a[1])))
+    monkeypatch.setattr(session_mod, "_find_browser_pid", lambda path: 123)
+    monkeypatch.setattr(session_mod, "_cleanup_profile_browsers", lambda: None)
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: _PWFactory())
+    session = _session(tmp_path)
+    session._platform_probe = fake_platform_probe  # type: ignore[method-assign]
+
+    await session.start()
+    await session.cleanup()
+
+    assert verified and verified[0][0] == session_mod.STATE_LOGGED_IN
+    assert recorded == []  # verify 由 apply 内部回填,会话不重复写
 
 
 @pytest.mark.asyncio

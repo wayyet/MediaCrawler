@@ -27,12 +27,14 @@ from check_login import (
 )
 from tools import utils
 from tools.browser_launcher import BrowserLauncher
-from tools.cdp_browser import CDPBrowserManager
+from tools.edge_browser import EdgeBrowserManager
+from tools.edge_profile import profile_label, resolve_profile_spec
 from tools.web_topic_profile import (
     PLATFORMS,
     PROFILE_NAME,
     apply_migration_plan,
     collect_migration_plan,
+    record_auth_result,
     shared_profile_path,
 )
 from var import crawler_type_var
@@ -192,7 +194,7 @@ class WebTopicSession:
         self.parent_pid = int(parent_pid)
         self.remigrate_profile = bool(remigrate_profile)
         self.playwright: Any = None
-        self.manager: Optional[CDPBrowserManager] = None
+        self.manager: Optional[EdgeBrowserManager] = None
         self.context: Any = None
         self.anchor_page: Any = None
         self.parent_watch: Optional[ParentWatch] = None
@@ -203,12 +205,16 @@ class WebTopicSession:
         self.closed = False
         self.seen_requests: set[Any] = set()
         self.original_show_qrcode: Any = None
+        self.profile_spec = resolve_profile_spec(PROFILE_NAME)
         self.summary: dict[str, Any] = {
             "mode": "single",
             "session_id": self.session_id,
             "supervisor_pid": os.getpid(),
             "launch_count": 0,
-            "profile_id": PROFILE_NAME,
+            "profile_id": self.profile_spec.profile_id,
+            # 脱敏标签:同一 Profile 的预检/生产可对比,且不泄露完整凭据路径
+            "profile_path_label": profile_label(self.profile_spec.user_data_dir),
+            "session_mode": self.profile_spec.mode,
             "closed": False,
         }
 
@@ -248,23 +254,30 @@ class WebTopicSession:
 
         self.playwright = await async_playwright().start()
         browser_path = self._browser_path()
+        self.profile_spec = resolve_profile_spec(PROFILE_NAME)
+        self.summary["profile_id"] = self.profile_spec.profile_id
+        self.summary["profile_path_label"] = profile_label(self.profile_spec.user_data_dir)
+        self.summary["session_mode"] = self.profile_spec.mode
         migration_plan = await collect_migration_plan(
             self.playwright,
             project_root=os.getcwd(),
             platforms=self.platform_chain,
             browser_path=browser_path,
             force=self.remigrate_profile,
+            profile_id=self.profile_spec.profile_id,
         )
         if self.parent_dead:
             raise ParentDied()
 
         config.SAVE_LOGIN_STATE = True
-        self.manager = CDPBrowserManager(
+        # [MC-EDGE-AUTH-20261211-01 Phase 2] 统一 Edge 会话:与 check_login 使用
+        # 同一 Profile/同一解析策略(managed 默认 → 同一个专用 Edge User Data 根)。
+        self.manager = EdgeBrowserManager(
             launch_attempts=1,
-            connect_existing=False,
             profile_name=PROFILE_NAME,
             debug_address="127.0.0.1",
             extra_browser_args=("--no-restore-last-session", "about:blank"),
+            session_id=self.session_id,
         )
         self.context = await self.manager.launch_and_connect(
             self.playwright,
@@ -274,8 +287,10 @@ class WebTopicSession:
         self.summary["cdp_port"] = self.manager.debug_port
         self.summary["browser_ws_id"] = _websocket_id(self.manager.browser_ws_url)
         self.summary["browser_pid"] = _find_browser_pid(
-            shared_profile_path(os.getcwd())
+            self.profile_spec.user_data_dir
         )
+        if self.manager.browser_pid:
+            self.summary["launcher_pid"] = self.manager.browser_pid
 
         pages = list(self.context.pages)
         self.anchor_page = pages[0] if pages else await self.context.new_page()
@@ -283,14 +298,55 @@ class WebTopicSession:
             await page.close()
         await self.anchor_page.goto("about:blank")
         await self.anchor_page.bring_to_front()
+        # 会话已可用:迁移后的探针验收需要能在同一 context 里开页面
+        self.ready = True
         self.summary["migration"] = await apply_migration_plan(
             self.context,
             migration_plan,
             project_root=os.getcwd(),
+            profile_id=self.profile_spec.profile_id,
+            verify=self._verify_after_migration if migration_plan.snapshots else None,
         )
-        self.ready = True
         self.current_task = None
         _emit({"type": "ready", **self.summary})
+
+    async def _verify_after_migration(self, platform: str) -> tuple[str, str]:
+        """迁移后立刻用平台探针验收(§5.6 规则 6):快照导入成功不算登录成功。
+
+        非交互 + 单平台超时上限,避免首次迁移拖慢会话启动。
+        """
+        probe: Optional[_PlatformProbe] = None
+        try:
+            probe = await self._platform_probe(platform)
+            return await asyncio.wait_for(
+                inspect_login(
+                    probe,
+                    interactive=False,
+                    on_progress=lambda event: _progress(event, platform),
+                ),
+                timeout=45,
+            )
+        except asyncio.TimeoutError:
+            return (STATE_CHECK_ERROR, "migration probe timeout")
+        finally:
+            if probe is not None:
+                with contextlib.suppress(Exception):
+                    await probe.cleanup(close_browser=False)
+
+    def _record_auth(self, platform: str, state: str, detail: str = "") -> None:
+        """把真实探针结果回填 marker(唯一认证判据来源,§5.8)。"""
+        try:
+            record_auth_result(
+                platform,
+                state,
+                project_root=os.getcwd(),
+                profile_id=self.profile_spec.profile_id,
+                detail=detail,
+            )
+        except Exception as exc:  # marker 写入失败不得影响主流程
+            utils.logger.warning(
+                f"[WebTopicSession] record auth result failed: {type(exc).__name__}"
+            )
 
     async def _platform_probe(self, platform: str) -> _PlatformProbe:
         if platform not in self.platform_chain or platform not in PLATFORMS:
@@ -339,6 +395,7 @@ class WebTopicSession:
                 with contextlib.suppress(Exception):
                     await probe.cleanup(close_browser=False)
         self._mark_lost_if_unhealthy()
+        self._record_auth(platform, state, str(detail or ""))
         error_code = (
             None
             if state == STATE_LOGGED_IN
@@ -399,7 +456,8 @@ class WebTopicSession:
                     "AUTH_REQUIRED" if state == STATE_NOT_LOGGED_IN else "NETWORK_ERROR"
                 )
                 detail = login_detail[:500]
-            else:
+            self._record_auth(platform, state, str(login_detail or ""))
+            if state == STATE_LOGGED_IN:
                 self._configure_search(
                     probe.crawler,
                     probe,
@@ -561,8 +619,10 @@ class WebTopicSession:
         if self.manager is not None:
             with contextlib.suppress(Exception):
                 await self.manager.cleanup(force=True)
-            with contextlib.suppress(Exception):
-                _cleanup_profile_browsers()
+            # attach 模式只断开 CDP,绝不按 profile 标记清理(那可能结束用户日常 Edge)
+            if not getattr(self.manager, "attach", False) and self.profile_spec.owned:
+                with contextlib.suppress(Exception):
+                    _cleanup_profile_browsers()
         if self.playwright is not None:
             with contextlib.suppress(Exception):
                 await self.playwright.stop()
@@ -601,7 +661,8 @@ async def run_session(init: dict[str, Any], *, parent_pid: int, remigrate_profil
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MediaCrawler single-browser web topic session")
-    parser.add_argument("--parent-pid", required=True, type=int)
+    # --cleanup-profile 只做"清理本项目拥有的浏览器",不需要父进程存活
+    parser.add_argument("--parent-pid", type=int, default=0)
     parser.add_argument("--remigrate-profile", action="store_true")
     parser.add_argument("--cleanup-profile", action="store_true")
     return parser.parse_args()
@@ -612,6 +673,8 @@ def main() -> int:
     if args.cleanup_profile:
         _cleanup_profile_browsers()
         return 0
+    if not args.parent_pid:
+        raise SystemExit("--parent-pid is required unless --cleanup-profile is used")
     return asyncio.run(
         run_session(
             {},

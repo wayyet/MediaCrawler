@@ -89,6 +89,41 @@ CDP_CONNECT_EXISTING = False
 # 设置为 False 可以保持浏览器运行，方便调试
 AUTO_CLOSE_BROWSER = True
 
+# ==================== Edge 登录态复用配置 (MC-EDGE-AUTH-20261211-01) ====================
+# 目标:一次在专用 Edge Profile 登录,后续预检/搜索/人工登录持续复用同一 Profile。
+# 实现说明见 docs/EDGE_LOGIN_REUSE.md;默认值等价于"不配置也能正确工作"。
+
+# 浏览器选择:edge | chrome | auto
+# edge(默认):只解析 Microsoft Edge,找不到时明确失败,不回退 Chrome —— 否则
+#   "检测到的第一个浏览器"可能是 Chrome,永远复用不到 Edge 登录态。
+# auto:沿用既有检测顺序(Chrome 优先)。
+BROWSER_TYPE = "edge"
+
+# 会话模式:managed | attach | isolated
+# managed(默认):MediaCrawler 用专用 Edge User Data 根自启浏览器,用户在该窗口
+#   登录一次,之后由持久化 Profile 复用;不占用日常 Edge 默认 Profile。
+# attach:连接用户**显式启动并授权**的 Edge CDP(不自动读取日常默认 Profile)。
+# isolated:回退到旧的 per-platform 独立 Profile(cdp_<platform>_user_data_dir)。
+EDGE_SESSION_MODE = "managed"
+
+# 专用 Edge User Data 根目录;留空 = %LOCALAPPDATA%\MediaCrawler\Edge\User Data
+# 禁止指向用户日常 Edge 默认目录(%LOCALAPPDATA%\Microsoft\Edge\User Data),
+# 启动前校验会直接拒绝(避免 Profile 锁冲突/浏览器数据损坏)。
+EDGE_USER_DATA_DIR = ""
+
+# User Data 根内的 Profile 目录名,例如 Default / Profile 1
+EDGE_PROFILE_DIRECTORY = "Default"
+
+# CDP 监听地址:自动化浏览器只允许回环;配置成 0.0.0.0 会被强制收敛到 127.0.0.1
+EDGE_CDP_HOST = "127.0.0.1"
+EDGE_CDP_PORT = 9222
+
+# managed 模式退出时是否关闭 MediaCrawler 自己启动的 Edge(attach 模式永远不动外部进程)
+EDGE_AUTO_CLOSE_BROWSER = True
+
+# 同一 Profile 的跨进程独占锁等待预算(秒);超时报"另一个 MediaCrawler 会话正在使用"
+EDGE_PROFILE_LOCK_TIMEOUT = 30
+
 # Data saving type option configuration, supports: csv, db, json, jsonl, sqlite, excel, postgres. It is best to save to DB, with deduplication function.
 SAVE_DATA_OPTION = "jsonl"  # csv or db or json or jsonl or sqlite or excel or postgres
 
