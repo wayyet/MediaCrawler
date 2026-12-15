@@ -45,6 +45,21 @@ from .help import BilibiliSign
 from .media import DASH_FNVAL
 
 
+# 2026-12-14 auto-video-editor 第15期:仅把 B 站 nav 的**明确认证拒绝消息**归为
+# NOT_LOGGED_IN;其它 DataFetchError / 网络 / JSON 解析 / 未知 API 错误一律
+# CHECK_ERROR(fail-closed)。精确消息匹配是最小安全修复,若后续取得稳定、经
+# 实测确认的认证错误码,应改为错误码白名单为主、消息匹配作兼容兜底。
+_BILI_EXPLICIT_AUTH_MESSAGES = frozenset({"账号未登录"})
+
+
+def _is_explicit_bili_auth_rejection(exc: BaseException) -> bool:
+    """仅匹配已观察到的精确认证拒绝消息;不得把全部 DataFetchError 当未登录。"""
+    return (
+        isinstance(exc, DataFetchError)
+        and str(exc).strip() in _BILI_EXPLICIT_AUTH_MESSAGES
+    )
+
+
 def _extract_pinned_comments(value: Any) -> List[Dict]:
     if isinstance(value, dict):
         if value.get("rpid") is not None:
@@ -177,6 +192,12 @@ class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
         """
         try:
             response = await self.get("/x/web-interface/nav")
+        except DataFetchError as exc:
+            # 明确认证拒绝(如 code=-101 message=账号未登录)→ NOT_LOGGED_IN,
+            # 允许双探测确认后进入二维码登录;其余 DataFetchError 仍 CHECK_ERROR。
+            if _is_explicit_bili_auth_rejection(exc):
+                return ("NOT_LOGGED_IN", "nav explicit authentication rejection")
+            return ("CHECK_ERROR", f"{type(exc).__name__}: {exc}")
         except Exception as e:
             return ("CHECK_ERROR", f"{type(e).__name__}: {e}")
         if not isinstance(response, dict):
