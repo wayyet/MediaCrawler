@@ -52,6 +52,17 @@ class ParentDied(Exception):
     pass
 
 
+def _page_closed(page: Any) -> bool:
+    """页面是否已关闭(兼容 Playwright Page.is_closed() 与测试替身的 closed 属性)。"""
+    checker = getattr(page, "is_closed", None)
+    if callable(checker):
+        try:
+            return bool(checker())
+        except Exception:
+            return True
+    return bool(getattr(page, "closed", False))
+
+
 def _emit(payload: dict[str, Any]) -> None:
     message = {"protocol_version": PROTOCOL_VERSION, **payload}
     try:
@@ -197,6 +208,11 @@ class WebTopicSession:
         self.manager: Optional[EdgeBrowserManager] = None
         self.context: Any = None
         self.anchor_page: Any = None
+        # [auto-video-editor 第16期] 非交互复核共用的后台标签页:每个会话最多新开 1 个,
+        # 之后的复核都在它上面 goto,不切前台、不关闭;init script 只注入一次。
+        self.verify_page: Any = None
+        self.verify_page_scripts: set[str] = set()
+        self.verify_page_open_count = 0
         self.parent_watch: Optional[ParentWatch] = None
         self.current_task: Optional[asyncio.Task] = None
         self.parent_dead = False
@@ -348,7 +364,49 @@ class WebTopicSession:
                 f"[WebTopicSession] record auth result failed: {type(exc).__name__}"
             )
 
-    async def _platform_probe(self, platform: str) -> _PlatformProbe:
+    async def _restore_foreground(self, *, exclude: Any) -> None:
+        """新开后台复核页会抢焦点:把焦点还给人工登录页(没有登录页时不动)。"""
+        candidates = [
+            page
+            for page in list(getattr(self.context, "pages", []) or [])
+            if page is not exclude
+            and page is not self.anchor_page
+            and not _page_closed(page)
+            and str(getattr(page, "url", "") or "") not in ("", "about:blank")
+        ]
+        if not candidates:
+            return
+        with contextlib.suppress(Exception):
+            await candidates[0].bring_to_front()
+
+    async def _background_verify_page(self) -> Any:
+        """取回(或首次新建)后台复核页。
+
+        - 同一会话只在首次复核、或该页已被关闭时新开;新开后立即把焦点还给登录页;
+        - 之后的复核复用它:不 bring_to_front、不 close,人工登录窗口不再被打断;
+        - 新页面没有任何 init script,注入记录随之清空。
+        """
+        page = self.verify_page
+        if page is not None and not _page_closed(page):
+            return page
+        page = await self.context.new_page()
+        self.verify_page = page
+        self.verify_page_scripts = set()
+        self.verify_page_open_count += 1
+        self.summary["verify_page_open_count"] = self.verify_page_open_count
+        await self._restore_foreground(exclude=page)
+        return page
+
+    @staticmethod
+    def _detach_page(probe: Optional[_PlatformProbe]) -> None:
+        """让 probe.cleanup(close_browser=False) 不关闭共用的后台复核页。"""
+        crawler = getattr(probe, "crawler", None)
+        if crawler is not None:
+            crawler.context_page = None
+
+    async def _platform_probe(
+        self, platform: str, *, background: bool = False
+    ) -> _PlatformProbe:
         if platform not in self.platform_chain or platform not in PLATFORMS:
             raise ValueError(f"platform not allowed in session: {platform!r}")
         if not self._healthy():
@@ -356,6 +414,21 @@ class WebTopicSession:
             raise RuntimeError("browser session is not healthy")
         config.PLATFORM = platform
         config.LOGIN_TYPE = "qrcode"
+        if background:
+            # 非交互复核:复用后台复核页,不切前台、不关页(第16期)
+            probe = _PlatformProbe(platform, interactive=False)
+            page = await self._background_verify_page()
+            try:
+                await probe.setup(
+                    self.playwright,
+                    browser_context=self.context,
+                    page=page,
+                    injected_scripts=self.verify_page_scripts,
+                )
+            except BaseException:
+                self._detach_page(probe)
+                raise
+            return probe
         probe = _PlatformProbe(platform, interactive=True)
         page = await self.context.new_page()
         try:
@@ -378,12 +451,18 @@ class WebTopicSession:
         detail = "not run"
         login_attempted = False
         probe: Optional[_PlatformProbe] = None
+        interactive = bool(message.get("interactive", True))
+        # 第16期:非交互复核(登录关卡的预检/重新检测/确认复核)不弹出新标签页
+        background = not interactive
         try:
-            probe = await self._platform_probe(platform)
+            if background:
+                probe = await self._platform_probe(platform, background=True)
+            else:
+                probe = await self._platform_probe(platform)
             _progress("probing", platform)
             state, detail, login_attempted = await inspect_login(
                 probe,
-                interactive=bool(message.get("interactive", True)),
+                interactive=interactive,
                 on_progress=lambda event: _progress(event, platform),
             )
         except SystemExit as exc:
@@ -392,6 +471,8 @@ class WebTopicSession:
             state, detail = STATE_CHECK_ERROR, _error_detail(exc)
         finally:
             if probe is not None:
+                if background:
+                    self._detach_page(probe)
                 with contextlib.suppress(Exception):
                     await probe.cleanup(close_browser=False)
         self._mark_lost_if_unhealthy()
@@ -630,6 +711,7 @@ class WebTopicSession:
             utils.show_qrcode = self.original_show_qrcode
         self.closed = True
         self.ready = False
+        self.verify_page = None
         self.summary["closed"] = True
         self.summary["cleanup_ms"] = int((time.monotonic() - started) * 1000)
         _emit({"type": "session_closed", **self.summary})

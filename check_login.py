@@ -105,7 +105,13 @@ class _PlatformProbe:
         playwright: Any,
         browser_context: Any = None,
         page: Any = None,
+        injected_scripts: Optional[set[str]] = None,
     ) -> None:
+        """``injected_scripts``:复用同一页面时传入(auto-video-editor 第16期后台复核页)。
+
+        Playwright 的 page.add_init_script 会在该页面之后每次导航都执行,复用页面时
+        重复注入会叠加;传入集合后每个脚本对该页面只注入一次。缺省 None = 旧行为。
+        """
         # CDP profile 由全局 config.PLATFORM 决定,必须在启动 CDP 前设置(§2.5)
         assert config.PLATFORM == self.platform, (
             f"config.PLATFORM={config.PLATFORM!r} != requested {self.platform!r}"
@@ -129,12 +135,18 @@ class _PlatformProbe:
             page = await browser_context.new_page()
         crawler.context_page = page
         if not owns_browser and self.platform == "dy":
-            await page.add_init_script(path="libs/stealth.min.js")
+            if injected_scripts is None or "stealth" not in injected_scripts:
+                await page.add_init_script(path="libs/stealth.min.js")
+                if injected_scripts is not None:
+                    injected_scripts.add("stealth")
         if self.platform == "ks":
             # 生产 core 在 goto 之前注入签名捕获脚本(core.py:105)
             from media_platform.kuaishou.help import KS_SIGN_CAPTURE_SCRIPT
 
-            await page.add_init_script(KS_SIGN_CAPTURE_SCRIPT)
+            if injected_scripts is None or "ks_sign" not in injected_scripts:
+                await page.add_init_script(KS_SIGN_CAPTURE_SCRIPT)
+                if injected_scripts is not None:
+                    injected_scripts.add("ks_sign")
         await page.goto(self._home_url())
         self.client = await self._create_client()
 
